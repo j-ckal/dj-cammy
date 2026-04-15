@@ -1,0 +1,7 @@
+services:
+  dj-cammy:
+    build: .
+    container_name: dj-cammy
+    restart: unless-stopped
+    env_file:
+      - .env
