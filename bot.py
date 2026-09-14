@@ -25,6 +25,10 @@ class DiscordLoggingHandler(logging.Handler):
         self.timers = {}
 
     def emit(self, record):
+        # Playback errors arrive from Discord's audio thread.
+        self.bot.loop.call_soon_threadsafe(self._buffer_record, record)
+
+    def _buffer_record(self, record):
         log_entry = self.format(record).lower()
         guild_id = getattr(record, "guild_id", None)
 
@@ -91,9 +95,33 @@ YDL_OPTIONS = {
 }
 
 FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "before_options": "-rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
 }
+
+
+class CheckedAudio(discord.PCMVolumeTransformer):
+    """Keep the first decoded frame and propagate FFmpeg failures through volume control."""
+
+    first_frame = None
+
+    def read(self):
+        if self.first_frame is not None:
+            frame, self.first_frame = self.first_frame, None
+            return frame
+        frame = super().read()
+        if not frame and getattr(self.original, "_current_error", None):
+            raise RuntimeError("the audio stream stopped unexpectedly")
+        return frame
+
+    async def prepare(self):
+        try:
+            self.first_frame = await asyncio.wait_for(asyncio.to_thread(self.read), 20)
+            if not self.first_frame:
+                raise RuntimeError("YouTube returned no playable audio")
+        except BaseException:
+            self.cleanup()
+            raise
 
 
 class Track:
@@ -107,7 +135,7 @@ class Track:
         self.abr = data.get("abr")
 
     def create_source(self, volume=0.5):
-        return discord.PCMVolumeTransformer(
+        return CheckedAudio(
             discord.FFmpegPCMAudio(self.stream_url, **FFMPEG_OPTIONS),
             volume=volume,
         )
@@ -132,6 +160,7 @@ class MusicBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.queues: dict[int, list[Track]] = defaultdict(list)
         self.text_channels: dict[int, int] = {}
+        self.play_locks = defaultdict(asyncio.Lock)
 
     async def setup_hook(self):
         handler = DiscordLoggingHandler(self)
@@ -172,9 +201,14 @@ bot = MusicBot()
 
 
 async def play_next(guild: discord.Guild):
+    async with bot.play_locks[guild.id]:
+        await _play_next(guild)
+
+
+async def _play_next(guild: discord.Guild):
     guild_id = guild.id
     vc = guild.voice_client
-    if not vc:
+    if not vc or not vc.is_connected() or vc.is_playing() or vc.is_paused():
         return
 
     queue = bot.queues[guild_id]
@@ -182,19 +216,27 @@ async def play_next(guild: discord.Guild):
         return
 
     track = queue.pop(0)
+    source = None
     try:
         source = track.create_source()
+        await source.prepare()
     except Exception as e:
-        log.error("source error: %s", e, extra={"guild_id": guild_id})
-        await play_next(guild)
+        log.error("couldnae start **%s**: no playable audio received; try again or use another track (%s)",
+                  track.title, e or "audio timed out", extra={"guild_id": guild_id})
+        await _play_next(guild)
         return
 
     def after_playing(error):
         if error:
-            log.error("player error: %s", error, extra={"guild_id": guild_id})
+            log.error("playback failed for **%s**: %s — try again or use another track",
+                      track.title, error, extra={"guild_id": guild_id})
         asyncio.run_coroutine_threadsafe(play_next(guild), bot.loop)
 
-    vc.play(source, after=after_playing)
+    try:
+        vc.play(source, after=after_playing)
+    except Exception:
+        source.cleanup()
+        raise
 
     channel_id = bot.text_channels.get(guild_id)
     if channel_id:
@@ -229,11 +271,11 @@ async def play(interaction: discord.Interaction, query: str):
 
         bot.queues[guild_id].append(track)
 
-        if vc.is_playing():
+        if vc.is_playing() or vc.is_paused() or bot.play_locks[guild_id].locked():
             await interaction.followup.send(f"addit tae the cue **{track.title.lower()}**")
         else:
+            await interaction.followup.send(f"loadin **{track.title.lower()}**…")
             await play_next(interaction.guild)
-            await interaction.followup.send(f"foond **{track.title.lower()}**")
 
     except Exception as e:
         log.error("play error: %s", e, extra={"guild_id": guild_id})

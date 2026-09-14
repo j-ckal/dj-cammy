@@ -1,7 +1,13 @@
 services:
   dj-cammy:
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     build: .
     container_name: dj-cammy
     restart: unless-stopped
     env_file:
       - .env
+networks: {}

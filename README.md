@@ -17,7 +17,7 @@ A discord music bot that plays audio from YouTube using `yt-dlp` and `discord.py
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.12+
 - FFmpeg installed and on `PATH` (only needed for the non-Docker path)
 - A Discord bot token
 
@@ -51,6 +51,13 @@ In the [Discord Developer Portal](https://discord.com/developers/applications):
 
 ```bash
 docker compose up -d --build
+```
+
+To refresh dependencies in an existing image after a YouTube change:
+
+```bash
+docker compose build --no-cache
+docker compose up -d
 ```
 
 Logs:
