@@ -16,6 +16,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 log = logging.getLogger("djcammy")
 
 EMBED_CHUNK = 1900
+UPDATE_INTERVAL = 24 * 60 * 60
 
 
 class DiscordLoggingHandler(logging.Handler):
@@ -219,6 +220,31 @@ class MusicBot(commands.Bot):
 
         await self.tree.sync()
         log.info("synced slash commands for %s", self.user)
+        self.loop.create_task(self.update_yt_dlp_daily())
+
+    async def update_yt_dlp_daily(self):
+        """Upgrade yt-dlp once a day; restart into the new version when idle."""
+        while True:
+            await asyncio.sleep(UPDATE_INTERVAL)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "pip", "install", "--no-cache-dir",
+                "--disable-pip-version-check", "-q", "-U", "yt-dlp[default]",
+            )
+            if await proc.wait() != 0:
+                log.warning("yt-dlp update check failed")
+                continue
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "import yt_dlp.version as v; print(v.__version__)",
+                stdout=asyncio.subprocess.PIPE,
+            )
+            out, _ = await proc.communicate()
+            latest = out.decode().strip()
+            if not latest or latest == yt_dlp.version.__version__:
+                continue
+            log.info("yt-dlp %s -> %s, restarting when idle", yt_dlp.version.__version__, latest)
+            while any(vc.is_connected() for vc in self.voice_clients):
+                await asyncio.sleep(60)
+            os.execv(sys.executable, [sys.executable, *sys.argv])
 
     async def on_ready(self):
         log.info("logged in as %s (id: %s)", self.user, self.user.id)

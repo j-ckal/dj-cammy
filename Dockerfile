@@ -22,4 +22,4 @@ RUN pip install --no-cache-dir -U -r requirements.txt
 COPY . .
 
 # Command to run the bot when the container starts
-CMD ["python", "bot.py"]
+CMD ["./entrypoint.sh"]
