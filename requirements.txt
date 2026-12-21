@@ -1,0 +1,5 @@
+discord.py[voice]>=2.0.0
+yt-dlp[default]>=2026.8.19
+deno>=2.3.0,<3
+PyNaCl
+python-dotenv

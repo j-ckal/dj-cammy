@@ -1,0 +1,15 @@
+services:
+  dj-cammy:
+    logging:
+      driver: journald
+      options:
+        tag: "{{.Name}}"
+        labels: "com.docker.compose.project,com.docker.compose.service"
+    build: .
+    container_name: dj-cammy
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./config:/app/config:ro
+networks: {}
