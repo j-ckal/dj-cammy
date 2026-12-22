@@ -1,25 +1,19 @@
-# Use Python runtime as a parent image
-FROM python:3.12-slim
+FROM python:3.15.3-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
-# Set working directory in the container
-WORKDIR /app
-
-# Install ffmpeg and other dependencies
-RUN apt-get update && apt-get install -y \
-    ffmpeg \
-    libffi-dev \
-    libnacl-dev \
-    python3-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy the requirements file into the container
+# The bot upgrades yt-dlp with pip on every start and once a day, so its
+# packages live in a virtualenv that the unprivileged user owns.
+RUN useradd --uid 1000 --create-home bot \
+    && install -d -o bot -g bot /app /venv
+USER bot
+ENV PATH=/venv/bin:$PATH PYTHONUNBUFFERED=1
+WORKDIR /app
+
 COPY requirements.txt .
+RUN python -m venv /venv && pip install --no-cache-dir -r requirements.txt
 
-# Install packages specified in requirements.txt
-RUN pip install --no-cache-dir -U -r requirements.txt
+COPY bot.py entrypoint.sh ./
 
-# Copy rest of the application code into the container
-COPY . .
-
-# Command to run the bot when the container starts
 CMD ["./entrypoint.sh"]
