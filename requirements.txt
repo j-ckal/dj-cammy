@@ -1,4 +1,6 @@
 discord.py[voice]>=2.0.0
+# discord.py 2.7.1 never applies voice keys with davey 0.2+, so listeners hear silence.
+davey>=0.1.7,<0.2
 yt-dlp[default]>=2026.8.19
 deno>=2.3.0,<3
 PyNaCl
