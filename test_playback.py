@@ -1,8 +1,5 @@
 import asyncio
 import unittest
-import os
-import tempfile
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -11,33 +8,28 @@ import discord
 import bot as music
 
 
-class CookieTests(unittest.IsolatedAsyncioTestCase):
+class LookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_age_restriction_has_actionable_message(self):
-        with patch.dict(os.environ, {"YOUTUBE_COOKIE_FILE": ""}), patch.object(
+        with patch.object(
             music.yt_dlp.YoutubeDL, "extract_info",
             side_effect=music.yt_dlp.utils.DownloadError("Sign in to confirm your age"),
         ):
             with self.assertRaisesRegex(music.TrackUnavailable, "age-restricted"):
                 await music.Track.from_query("test", loop=asyncio.get_running_loop())
 
-    async def test_cookie_export_loaded_without_modification(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "cookies.txt"
-            contents = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tTEST\tfake-cookie\n"
-            path.write_text(contents)
-            path.chmod(0o400)
-            with patch.dict(os.environ, {"YOUTUBE_COOKIE_FILE": str(path)}):
-                with music.yt_dlp.YoutubeDL(music.YDL_OPTIONS) as ydl:
-                    music.load_youtube_cookies(ydl)
-                    self.assertEqual(ydl.cookiejar.get_cookie_header("https://www.youtube.com/"), "TEST=fake-cookie")
-                self.assertEqual(path.read_text(), contents)
+    async def test_fast_lookup_falls_back_to_default_clients(self):
+        used = []
 
-    async def test_missing_cookie_export_has_safe_message(self):
-        with patch.dict(os.environ, {"YOUTUBE_COOKIE_FILE": "/missing/private-cookie-export"}):
-            with music.yt_dlp.YoutubeDL(music.YDL_OPTIONS) as ydl:
-                with self.assertRaises(music.TrackUnavailable) as error:
-                    music.load_youtube_cookies(ydl)
-                self.assertNotIn("/missing/", str(error.exception))
+        def extract(ydl, query, download):
+            used.append("extractor_args" in ydl.params and bool(ydl.params["extractor_args"]))
+            if len(used) == 1:
+                raise music.yt_dlp.utils.DownloadError("Sign in to confirm you're not a bot")
+            return {"url": "stream"}
+
+        with patch.object(music.yt_dlp.YoutubeDL, "extract_info", extract):
+            track = await music.Track.from_query("test", loop=asyncio.get_running_loop())
+        self.assertEqual(track.stream_url, "stream")
+        self.assertEqual(used, [True, False])
 
 
 class FakeAudio(discord.AudioSource):
@@ -169,6 +161,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_is_refreshed_and_headers_are_forwarded(self):
         import shlex
         track = music.Track({"title": "old", "url": "expired", "webpage_url": "https://video"})
+        track.extracted_at -= music.STREAM_REUSE_SECONDS
         fresh = music.Track({"title": "new", "url": "fresh", "webpage_url": "https://video",
                              "http_headers": {"User-Agent": "some agent", "Referer": "https://video"}})
         with patch.object(music.Track, "from_query", AsyncMock(return_value=fresh)) as extract:
@@ -181,6 +174,21 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[args.index("-headers") + 1],
                          "User-Agent: some agent\r\nReferer: https://video\r\n")
         self.assertNotIn("nocheckcertificate", music.YDL_OPTIONS)
+
+    async def test_refresh_waits_until_stream_is_available(self):
+        for available_at, expected in ((1003, 3), (9999, music.MAX_STREAM_WAIT), (999, None), (None, None)):
+            with self.subTest(available_at=available_at):
+                with patch.object(music.Track, "from_query", AsyncMock()) as extract, \
+                        patch.object(music.time, "time", return_value=1000), \
+                        patch.object(music.asyncio, "sleep", AsyncMock()) as sleep:
+                    track = music.Track({"url": "fresh", "webpage_url": "https://video",
+                                         "available_at": available_at})
+                    await track.refresh()
+                extract.assert_not_awaited()
+                if expected is None:
+                    sleep.assert_not_awaited()
+                else:
+                    sleep.assert_awaited_once_with(expected)
 
     async def test_first_audio_frame_is_preserved(self):
         frame = b"\x01\x00" * 1920
@@ -204,6 +212,21 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         original._current_error = RuntimeError("FFmpeg exited with code 8")
         with self.assertRaisesRegex(RuntimeError, "stopped unexpectedly"):
             source.read()
+
+    async def test_unopenable_stream_is_looked_up_again(self):
+        vc = Mock()
+        vc.is_connected.return_value = True
+        vc.is_playing.return_value = vc.is_paused.return_value = False
+        guild = SimpleNamespace(id=123, voice_client=vc)
+        broken = Mock(prepare=AsyncMock(side_effect=RuntimeError("no audio")))
+        working = Mock(prepare=AsyncMock())
+        track = Mock(title="track", refresh=AsyncMock())
+        track.create_source.side_effect = [broken, broken, working]
+        music.bot.queues[guild.id] = [track]
+        await music.play_next(guild)
+        self.assertEqual([call.kwargs for call in track.refresh.await_args_list],
+                         [{}, {"force": True}, {"fallback": True}])
+        self.assertIs(vc.play.call_args.args[0], working)
 
     async def test_failed_track_is_not_announced_and_next_track_plays(self):
         vc = Mock()

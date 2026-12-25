@@ -3,6 +3,7 @@ import logging
 import shlex
 import os
 import sys
+import time
 from collections import defaultdict
 
 import discord
@@ -17,6 +18,9 @@ log = logging.getLogger("djcammy")
 
 EMBED_CHUNK = 1900
 UPDATE_INTERVAL = 24 * 60 * 60
+MAX_STREAM_WAIT = 60
+# YouTube stream links last about six hours; reuse them well within that.
+STREAM_REUSE_SECONDS = 60 * 60
 
 
 class DiscordLoggingHandler(logging.Handler):
@@ -97,6 +101,13 @@ YDL_OPTIONS = {
     "source_address": "0.0.0.0",
 }
 
+# This client needs no JavaScript challenge or ad wait, so it is several seconds faster
+# than yt-dlp's default clients, which remain the fallback.
+FAST_YDL_OPTIONS = {
+    **YDL_OPTIONS,
+    "extractor_args": {"youtube": {"player_client": ["visionos"]}},
+}
+
 FFMPEG_OPTIONS = {
     "before_options": "-rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
@@ -105,20 +116,6 @@ FFMPEG_OPTIONS = {
 
 class TrackUnavailable(Exception):
     """An expected extraction failure with a safe message for Discord."""
-
-
-def load_youtube_cookies(ydl):
-    path = os.getenv("YOUTUBE_COOKIE_FILE", "").strip()
-    if not path:
-        return
-    try:
-        # Load into this request's jar; never write back to the read-only export.
-        ydl.cookiejar.load(filename=path, ignore_expires=False)
-    except (OSError, ValueError):
-        raise TrackUnavailable(
-            "ah cannae read the YouTube cookies — ask the bot owner tae check "
-            "YOUTUBE_COOKIE_FILE and the Netscape cookies export"
-        ) from None
 
 
 class CheckedAudio(discord.PCMVolumeTransformer):
@@ -150,6 +147,7 @@ class Track:
 
     def __init__(self, data):
         self.data = data
+        self.extracted_at = time.time()
         self.title = data.get("title") or "unknown"
         self.webpage_url = data.get("webpage_url") or data.get("original_url")
         self.stream_url = data["url"]
@@ -172,26 +170,39 @@ class Track:
             volume=volume,
         )
 
-    async def refresh(self):
-        if not self.webpage_url:
-            raise ValueError("track has no reusable video URL")
-        refreshed = await self.from_query(self.webpage_url, loop=asyncio.get_running_loop())
-        self.__dict__.update(refreshed.__dict__)
+    async def refresh(self, *, force=False, fallback=False):
+        if force or fallback or time.time() - self.extracted_at >= STREAM_REUSE_SECONDS:
+            if not self.webpage_url:
+                raise ValueError("track has no reusable video URL")
+            refreshed = await self.from_query(
+                self.webpage_url, loop=asyncio.get_running_loop(), fallback=fallback
+            )
+            self.__dict__.update(refreshed.__dict__)
+        await self.wait_until_available()
+
+    async def wait_until_available(self):
+        """YouTube answers 403 until the pre-roll ad would have ended; yt-dlp only waits in downloads."""
+        delay = (self.data.get("available_at") or 0) - time.time()
+        if delay > 0:
+            await asyncio.sleep(min(delay, MAX_STREAM_WAIT))
 
     @classmethod
-    async def from_query(cls, query, *, loop):
+    async def from_query(cls, query, *, loop, fallback=False):
         def extract():
+            if not fallback:
+                try:
+                    with yt_dlp.YoutubeDL(FAST_YDL_OPTIONS) as ydl:
+                        return ydl.extract_info(query, download=False)
+                except yt_dlp.utils.DownloadError:
+                    log.info("fast YouTube lookup failed, trying the default clients")
             with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
-                load_youtube_cookies(ydl)
                 try:
                     return ydl.extract_info(query, download=False)
                 except yt_dlp.utils.DownloadError as exc:
                     message = str(exc).lower()
                     if "confirm your age" in message or "age-restricted" in message:
                         raise TrackUnavailable(
-                            "that video's age-restricted — try another upload, or ask the "
-                            "bot owner tae add fresh YouTube cookies from an account "
-                            "that can watch it"
+                            "that video's age-restricted — try another upload"
                         ) from None
                     raise TrackUnavailable(
                         "ah couldnae fetch that track from YouTube — try another link "
@@ -325,11 +336,19 @@ async def _play_next(guild: discord.Guild):
         track = queue.pop(0)
         source = None
         try:
-            await track.refresh()
-            if bot.generations[guild_id] != generation:
-                return
-            source = track.create_source()
-            await source.prepare()
+            # YouTube randomly refuses some streams; a new lookup usually gets a working one.
+            for attempt in ({}, {"force": True}, {"fallback": True}):
+                await track.refresh(**attempt)
+                if bot.generations[guild_id] != generation:
+                    return
+                source = track.create_source()
+                try:
+                    await source.prepare()
+                    break
+                except Exception:
+                    if "fallback" in attempt:
+                        raise
+                    log.info("stream would not open, looking it up again")
             async with bot.state_locks[guild_id]:
                 if (bot.generations[guild_id] != generation
                         or guild.voice_client is not vc or not vc.is_connected()):
